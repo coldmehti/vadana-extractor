@@ -1,6 +1,7 @@
 package ir.vadana.extractor.core
 
 import okhttp3.Call
+import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -10,12 +11,19 @@ import okhttp3.Response
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.URI
 import java.net.URLDecoder
 import java.net.UnknownHostException
+import java.util.Collections
+import java.util.Properties
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipFile
 import javax.net.ssl.SSLException
 
@@ -270,12 +278,11 @@ class ConnectClient internal constructor(
         }
     }
 
-    @Volatile
-    private var activeCall: Call? = null
+    private val activeCalls: MutableSet<Call> = Collections.newSetFromMap(ConcurrentHashMap())
 
     fun cancel() {
         cancelled.set(true)
-        activeCall?.cancel()
+        activeCalls.forEach { runCatching { it.cancel() } }
     }
 
     private fun checkNotCancelled() {
@@ -292,26 +299,37 @@ class ConnectClient internal constructor(
         return "$u${sep}session=$token"
     }
 
-    private fun buildRequest(url: HttpUrl, includeSessionCookie: Boolean): Request {
+    private fun buildRequest(
+        url: HttpUrl,
+        includeSessionCookie: Boolean,
+        rangeHeader: String? = null
+    ): Request {
         val builder = Request.Builder()
             .url(url)
             .header("User-Agent", "Mozilla/5.0")
         if (includeSessionCookie && token.isNotEmpty()) {
             builder.header("Cookie", "BREEZESESSION=$token")
         }
+        if (!rangeHeader.isNullOrBlank()) {
+            builder.header("Range", rangeHeader)
+        }
         return builder.build()
     }
 
-    private fun executeWithSafeRedirects(path: String, maxRedirects: Int = 5): Response {
+    private fun executeWithSafeRedirects(
+        path: String,
+        maxRedirects: Int = 5,
+        rangeHeader: String? = null
+    ): Response {
         var currentUrl: HttpUrl = fullUrl(path).toHttpUrlOrNull()
             ?: throw IOException("آدرس نامعتبر است: $path")
         var hops = 0
         while (true) {
             checkNotCancelled()
             val sameOrigin = RedirectPolicy.isSameOrigin(originUrl, currentUrl)
-            val req = buildRequest(currentUrl, includeSessionCookie = sameOrigin)
+            val req = buildRequest(currentUrl, includeSessionCookie = sameOrigin, rangeHeader = rangeHeader)
             val call = http.newCall(req)
-            activeCall = call
+            activeCalls.add(call)
             val resp = try {
                 call.execute()
             } catch (e: SSLException) {
@@ -320,7 +338,7 @@ class ConnectClient internal constructor(
                     e
                 )
             } finally {
-                if (activeCall === call) activeCall = null
+                activeCalls.remove(call)
             }
 
             if (resp.code in setOf(301, 302, 303, 307, 308)) {
@@ -394,17 +412,332 @@ class ConnectClient internal constructor(
         }
     }
 
+    private data class RangeProbe(
+        val totalLength: Long,
+        val etag: String,
+        val lastModified: String
+    )
+
+    private data class SegmentState(
+        val start: Long,
+        val end: Long,
+        @Volatile var done: Long
+    ) {
+        val length: Long get() = end - start + 1L
+        val isComplete: Boolean get() = done >= length
+    }
+
+    private fun probeRangeSupport(path: String): RangeProbe? {
+        return try {
+            executeWithSafeRedirects(path, rangeHeader = "bytes=0-1").use { resp ->
+                if (resp.code != 206) return null
+                val contentRange = resp.header("Content-Range").orEmpty()
+                val slashIdx = contentRange.lastIndexOf('/')
+                if (slashIdx < 0) return null
+                val totalLength = contentRange.substring(slashIdx + 1).trim().toLongOrNull() ?: return null
+                if (totalLength < MIN_PARALLEL_BYTES) return null
+                val headBytes = resp.body?.bytes() ?: return null
+                if (headBytes.size < 2 || headBytes[0] != 'P'.code.toByte() || headBytes[1] != 'K'.code.toByte()) {
+                    throw RuntimeException("فایل دریافتی پکیج معتبر نیست (احتمالاً صفحه لاگین برگشته یا session منقضی شده).")
+                }
+                RangeProbe(
+                    totalLength = totalLength,
+                    etag = resp.header("ETag").orEmpty().trim(),
+                    lastModified = resp.header("Last-Modified").orEmpty().trim()
+                )
+            }
+        } catch (e: Exception) {
+            if (cancelled.get() || Thread.currentThread().isInterrupted) throw e
+            if (e is SecurityException) throw e
+            if (e is RuntimeException && (
+                    e.message?.contains("معتبر نیست") == true ||
+                    e.message?.contains("SSL") == true
+                )
+            ) throw e
+            null
+        }
+    }
+
+    private fun pruneStaleResumeFiles(dir: File) {
+        val cutoff = System.currentTimeMillis() - RESUME_TTL_MS
+        dir.listFiles()?.forEach { f ->
+            if ((f.name.endsWith(".zip.part") || f.name.endsWith(".zip.state") || f.name.endsWith(".zip.state.tmp")) &&
+                f.lastModified() in 1L until cutoff
+            ) {
+                runCatching { f.delete() }
+            }
+        }
+    }
+
+    private fun loadResumeSegments(
+        partFile: File,
+        stateFile: File,
+        probe: RangeProbe
+    ): List<SegmentState>? {
+        if (!partFile.exists() || !stateFile.exists()) return null
+        if (partFile.length() != probe.totalLength) return null
+        return try {
+            val props = Properties()
+            stateFile.inputStream().use { props.load(it) }
+            if (props.getProperty("version") != "1") return null
+            if (props.getProperty("total")?.toLongOrNull() != probe.totalLength) return null
+            if (props.getProperty("etag").orEmpty() != probe.etag) return null
+            if (props.getProperty("lastModified").orEmpty() != probe.lastModified) return null
+            val count = props.getProperty("segments")?.toIntOrNull() ?: return null
+            if (count !in 1..16) return null
+            val list = mutableListOf<SegmentState>()
+            var covered = 0L
+            for (i in 0 until count) {
+                val raw = props.getProperty("seg.$i") ?: return null
+                val parts = raw.split(':')
+                if (parts.size != 3) return null
+                val s = parts[0].toLongOrNull() ?: return null
+                val e = parts[1].toLongOrNull() ?: return null
+                val d = parts[2].toLongOrNull() ?: return null
+                if (s < 0 || e < s || d < 0 || d > (e - s + 1L)) return null
+                list.add(SegmentState(s, e, d))
+                covered += (e - s + 1L)
+            }
+            if (covered != probe.totalLength) return null
+            list
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun saveResumeSegments(
+        stateFile: File,
+        probe: RangeProbe,
+        segments: List<SegmentState>
+    ) {
+        val props = Properties()
+        props.setProperty("version", "1")
+        props.setProperty("total", probe.totalLength.toString())
+        props.setProperty("etag", probe.etag)
+        props.setProperty("lastModified", probe.lastModified)
+        props.setProperty("segments", segments.size.toString())
+        segments.forEachIndexed { idx, seg ->
+            props.setProperty("seg.$idx", "${seg.start}:${seg.end}:${seg.done}")
+        }
+        val tmp = File(stateFile.parentFile, "${stateFile.name}.tmp")
+        tmp.outputStream().use { props.store(it, null) }
+        if (!tmp.renameTo(stateFile)) {
+            tmp.copyTo(stateFile, overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    private fun verifyZipIntegrity(file: File): Boolean {
+        return try {
+            ZipFile(file).use { zf ->
+                zf.entries().hasMoreElements()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun promotePartFile(partFile: File, destFile: File) {
+        destFile.parentFile?.mkdirs()
+        if (destFile.exists()) destFile.delete()
+        if (!partFile.renameTo(destFile)) {
+            partFile.copyTo(destFile, overwrite = true)
+            partFile.delete()
+        }
+    }
+
+    private fun downloadPackageParallel(
+        path: String,
+        destZip: File,
+        partZip: File,
+        stateFile: File,
+        probe: RangeProbe,
+        connections: Int,
+        keepPartialOnInterrupt: Boolean,
+        onProgress: ((Long, Long) -> Unit)?
+    ): Boolean {
+        partZip.parentFile?.mkdirs()
+        val stateLock = Any()
+
+        val segCount = connections.coerceIn(1, 8).coerceAtMost(
+            (probe.totalLength / MIN_SEGMENT_BYTES).toInt().coerceAtLeast(1)
+        )
+        val segments: List<SegmentState> = loadResumeSegments(partZip, stateFile, probe) ?: run {
+            runCatching { partZip.delete() }
+            runCatching { stateFile.delete() }
+            RandomAccessFile(partZip, "rw").use { it.setLength(probe.totalLength) }
+            val chunkSize = probe.totalLength / segCount
+            val fresh = (0 until segCount).map { i ->
+                val s = i * chunkSize
+                val e = if (i == segCount - 1) probe.totalLength - 1L else (s + chunkSize - 1L)
+                SegmentState(s, e, 0L)
+            }
+            synchronized(stateLock) { saveResumeSegments(stateFile, probe, fresh) }
+            fresh
+        }
+
+        val totalGot = AtomicLong(segments.sumOf { it.done })
+        val lastProgressMs = AtomicLong(0L)
+        onProgress?.invoke(totalGot.get(), probe.totalLength)
+
+        val fallbackRequired = AtomicBoolean(false)
+        val firstError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val pool = Executors.newFixedThreadPool(segments.size) { r ->
+            Thread(r, "vadana-dl").apply { isDaemon = true }
+        }
+
+        try {
+            val futures: List<Future<*>> = segments.map { seg ->
+                pool.submit {
+                    var segAttempts = 0
+                    while (!seg.isComplete && !cancelled.get() && !fallbackRequired.get() && firstError.get() == null) {
+                        segAttempts++
+                        val reqStart = seg.start + seg.done
+                        val reqEnd = seg.end
+                        if (reqStart > reqEnd) break
+                        try {
+                            executeWithSafeRedirects(path, rangeHeader = "bytes=$reqStart-$reqEnd").use { resp ->
+                                if (resp.code != 206) {
+                                    fallbackRequired.set(true)
+                                    return@submit
+                                }
+                                val body = resp.body ?: throw IOException("پاسخ سرور خالی است.")
+                                body.byteStream().use { input ->
+                                    RandomAccessFile(partZip, "rw").use { raf ->
+                                        raf.seek(reqStart)
+                                        val buf = ByteArray(65536)
+                                        var sinceSave = 0L
+                                        var remaining = reqEnd - reqStart + 1L
+                                        while (remaining > 0L) {
+                                            checkNotCancelled()
+                                            if (fallbackRequired.get() || firstError.get() != null) return@submit
+                                            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                                            val n = input.read(buf, 0, toRead)
+                                            if (n <= 0) break
+                                            raf.write(buf, 0, n)
+                                            seg.done += n
+                                            remaining -= n
+                                            sinceSave += n
+                                            val cur = totalGot.addAndGet(n.toLong())
+                                            val now = System.currentTimeMillis()
+                                            val prev = lastProgressMs.get()
+                                            if (now - prev >= 120L || cur >= probe.totalLength) {
+                                                if (lastProgressMs.compareAndSet(prev, now) || cur >= probe.totalLength) {
+                                                    onProgress?.invoke(cur, probe.totalLength)
+                                                }
+                                            }
+                                            if (sinceSave >= 524_288L) {
+                                                sinceSave = 0L
+                                                synchronized(stateLock) { saveResumeSegments(stateFile, probe, segments) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            synchronized(stateLock) { saveResumeSegments(stateFile, probe, segments) }
+                            if (!seg.isComplete) {
+                                throw IOException("اتصال قطعه دانلود ناتمام بسته شد.")
+                            }
+                        } catch (e: Throwable) {
+                            synchronized(stateLock) { runCatching { saveResumeSegments(stateFile, probe, segments) } }
+                            if (cancelled.get() || Thread.currentThread().isInterrupted || e is SecurityException) {
+                                firstError.compareAndSet(null, e)
+                                return@submit
+                            }
+                            if (segAttempts >= 3) {
+                                firstError.compareAndSet(null, e)
+                                return@submit
+                            }
+                            try {
+                                Thread.sleep(1500L * segAttempts)
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                firstError.compareAndSet(null, IOException("عملیات توسط کاربر متوقف شد."))
+                                return@submit
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (f in futures) {
+                try {
+                    f.get()
+                } catch (e: Exception) {
+                    firstError.compareAndSet(null, e.cause ?: e)
+                }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        if (fallbackRequired.get()) {
+            runCatching { partZip.delete() }
+            runCatching { stateFile.delete() }
+            return false
+        }
+
+        firstError.get()?.let { err ->
+            synchronized(stateLock) { runCatching { saveResumeSegments(stateFile, probe, segments) } }
+            if (!keepPartialOnInterrupt) {
+                runCatching { partZip.delete() }
+                runCatching { stateFile.delete() }
+            }
+            if (err is Exception) throw err
+            throw RuntimeException(err)
+        }
+
+        checkNotCancelled()
+        if (!segments.all { it.isComplete } || partZip.length() != probe.totalLength || !verifyZipIntegrity(partZip)) {
+            runCatching { partZip.delete() }
+            runCatching { stateFile.delete() }
+            return false
+        }
+
+        promotePartFile(partZip, destZip)
+        runCatching { stateFile.delete() }
+        onProgress?.invoke(probe.totalLength, probe.totalLength)
+        return true
+    }
+
     fun downloadPackage(
         recId: String,
         destZip: File,
         attempts: Int = 3,
+        connections: Int = DEFAULT_PARALLEL_CONNECTIONS,
+        resumeDir: File? = null,
         onProgress: ((Long, Long) -> Unit)? = null
     ): File {
         val path = "/$recId/output/$recId.zip?download=zip"
+        val stagingDir = (resumeDir ?: destZip.parentFile)?.apply { mkdirs() }
+        if (resumeDir != null) {
+            pruneStaleResumeFiles(resumeDir)
+        }
+        val partZip = File(stagingDir, "${recId}.zip.part")
+        val stateFile = File(stagingDir, "${recId}.zip.state")
+
+        if (connections > 1) {
+            val probe = probeRangeSupport(path)
+            if (probe != null) {
+                val parallelOk = downloadPackageParallel(
+                    path = path,
+                    destZip = destZip,
+                    partZip = partZip,
+                    stateFile = stateFile,
+                    probe = probe,
+                    connections = connections,
+                    keepPartialOnInterrupt = resumeDir != null,
+                    onProgress = onProgress
+                )
+                if (parallelOk) return destZip
+            }
+        }
+
+        // Fallback: reliable single-stream download
         var lastError: Exception? = null
         for (attempt in 1..attempts) {
             checkNotCancelled()
-            val partZip = File(destZip.parentFile, "${destZip.name}.part")
+            val singlePart = File(destZip.parentFile, "${destZip.name}.part")
             try {
                 executeWithSafeRedirects(path).use { resp ->
                     if (resp.code != 200) {
@@ -414,7 +747,7 @@ class ConnectClient internal constructor(
                     val total = body.contentLength()
                     destZip.parentFile?.mkdirs()
                     body.byteStream().use { input ->
-                        FileOutputStream(partZip).use { out ->
+                        FileOutputStream(singlePart).use { out ->
                             val buf = ByteArray(65536)
                             var got = 0L
                             var checkedHeader = false
@@ -434,15 +767,11 @@ class ConnectClient internal constructor(
                             }
                         }
                     }
-                    if (destZip.exists()) destZip.delete()
-                    if (!partZip.renameTo(destZip)) {
-                        partZip.copyTo(destZip, overwrite = true)
-                        partZip.delete()
-                    }
+                    promotePartFile(singlePart, destZip)
                     return destZip
                 }
             } catch (e: Exception) {
-                partZip.delete()
+                singlePart.delete()
                 lastError = e
                 if (cancelled.get() || Thread.currentThread().isInterrupted) throw e
                 if (e is SecurityException) throw e
@@ -461,8 +790,18 @@ class ConnectClient internal constructor(
     }
 
     companion object {
+        const val DEFAULT_PARALLEL_CONNECTIONS = 6
+        internal const val MIN_PARALLEL_BYTES = 1_048_576L // 1 MB
+        private const val MIN_SEGMENT_BYTES = 524_288L     // 512 KB per segment
+        private const val RESUME_TTL_MS = 24L * 60L * 60L * 1000L
+
         internal fun buildStandardClient(dns: Dns = SafePublicDns()): OkHttpClient {
+            val dispatcher = Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 12
+            }
             return OkHttpClient.Builder()
+                .dispatcher(dispatcher)
                 .dns(dns)
                 .connectTimeout(25, TimeUnit.SECONDS)
                 .readTimeout(60, TimeUnit.SECONDS)

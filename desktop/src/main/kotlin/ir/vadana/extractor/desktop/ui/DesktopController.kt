@@ -293,13 +293,20 @@ class DesktopController {
                     client = c
                     activeClient = c
                     val dlZip = File(workDir, "${rec.recId}.zip")
+                    val resumeDir = File(System.getProperty("java.io.tmpdir"), "vadana_dl_resume").apply { mkdirs() }
                     updateProgress("در حال دانلود پکیج کلاس...", 5)
                     var dlStartMs = System.currentTimeMillis()
+                    var initialGot = -1L
                     var lastLogMs = 0L
                     val dlProgress: (Long, Long) -> Unit = { got, total ->
                         val now = System.currentTimeMillis()
+                        if (initialGot < 0L) {
+                            initialGot = got
+                            dlStartMs = now
+                        }
                         val elapsedSec = ((now - dlStartMs).coerceAtLeast(1L)) / 1000.0
-                        val speedKbs = (got / 1024.0) / elapsedSec
+                        val deltaBytes = (got - initialGot).coerceAtLeast(0L)
+                        val speedKbs = (deltaBytes / 1024.0) / elapsedSec
                         val speedStr = if (speedKbs >= 1024) String.format(Locale.US, "%.1f MB/s", speedKbs / 1024.0)
                         else String.format(Locale.US, "%.0f KB/s", speedKbs)
                         val mbGot = String.format(Locale.US, "%.1f", got / (1024.0 * 1024.0))
@@ -312,7 +319,7 @@ class DesktopController {
                         }
                     }
                     try {
-                        c.downloadPackage(rec.recId, dlZip, onProgress = dlProgress)
+                        c.downloadPackage(rec.recId, dlZip, resumeDir = resumeDir, onProgress = dlProgress)
                     } catch (e: Exception) {
                         checkCancelled()
                         if (e.message?.contains("SSL") == true) throw e
@@ -322,7 +329,8 @@ class DesktopController {
                             log("Resolved room -> recId=$resolved")
                             rec = rec.copy(recId = resolved)
                             dlStartMs = System.currentTimeMillis()
-                            c.downloadPackage(rec.recId, dlZip, onProgress = dlProgress)
+                            initialGot = -1L
+                            c.downloadPackage(rec.recId, dlZip, resumeDir = resumeDir, onProgress = dlProgress)
                         } else {
                             throw e
                         }

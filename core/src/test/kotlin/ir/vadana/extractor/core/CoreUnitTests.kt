@@ -465,5 +465,112 @@ class CoreUnitTests {
         assertEquals("", WhiteboardParser.extractCoursePrefix("فصل ۲"))
         assertEquals("", WhiteboardParser.extractCoursePrefix("   "))
     }
+
+    @Test
+    fun parallelRangeDownloadAndResumeWorkEndToEnd() {
+        val tmpDir = Files.createTempDirectory("vadana_parallel_dl").toFile()
+        val sourceZip = File(tmpDir, "source.zip")
+        // Build a valid ~1.6 MB uncompressed ZIP (STORE) so totalLength > MIN_PARALLEL_BYTES (1 MB)
+        ZipOutputStream(FileOutputStream(sourceZip)).use { zos ->
+            val payload = ByteArray(1_600_000) { i -> ((i * 31 + 7) and 0xFF).toByte() }
+            val entry = ZipEntry("lesson.bin").apply {
+                method = ZipEntry.STORED
+                size = payload.size.toLong()
+                compressedSize = payload.size.toLong()
+                crc = java.util.zip.CRC32().apply { update(payload) }.value
+            }
+            zos.putNextEntry(entry)
+            zos.write(payload)
+            zos.closeEntry()
+        }
+        val zipBytes = sourceZip.readBytes()
+        assertTrue(zipBytes.size > ConnectClient.MIN_PARALLEL_BYTES.toInt())
+
+        val rangeRequests = AtomicInteger(0)
+        val slowMode = java.util.concurrent.atomic.AtomicBoolean(false)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = java.util.concurrent.Executors.newCachedThreadPool()
+        server.createContext("/rec123/output/rec123.zip") { ex ->
+            val range = ex.requestHeaders.getFirst("Range")
+            ex.responseHeaders.add("Accept-Ranges", "bytes")
+            ex.responseHeaders.add("ETag", "\"vadana-test-etag-1\"")
+            if (range != null && range.startsWith("bytes=")) {
+                rangeRequests.incrementAndGet()
+                val parts = range.removePrefix("bytes=").split("-")
+                val start = parts[0].toLong()
+                val end = parts[1].toLong().coerceAtMost(zipBytes.size - 1L)
+                val len = (end - start + 1L).toInt()
+                ex.responseHeaders.add("Content-Range", "bytes $start-$end/${zipBytes.size}")
+                ex.sendResponseHeaders(206, len.toLong())
+                ex.responseBody.use { out ->
+                    if (!slowMode.get() || len <= 2) {
+                        out.write(zipBytes, start.toInt(), len)
+                    } else {
+                        var offset = start.toInt()
+                        var left = len
+                        while (left > 0) {
+                            val step = minOf(32768, left)
+                            out.write(zipBytes, offset, step)
+                            out.flush()
+                            offset += step
+                            left -= step
+                            Thread.sleep(15)
+                        }
+                    }
+                }
+            } else {
+                ex.sendResponseHeaders(200, zipBytes.size.toLong())
+                ex.responseBody.use { it.write(zipBytes) }
+            }
+        }
+        server.start()
+        try {
+            val port = server.address.port
+            val http = localRoutingClient(mapOf(port to port))
+
+            // 1) Full parallel download with 4 connections
+            val out1 = File(tmpDir, "out1.zip")
+            val resumeDir = File(tmpDir, "resume").apply { mkdirs() }
+            val client1 = ConnectClient("https://vadavc13.ec.iau.ir:$port", "tok123", http)
+            client1.downloadPackage("rec123", out1, connections = 4, resumeDir = resumeDir)
+            assertTrue(rangeRequests.get() >= 4, "Expected at least 4 Range requests, got ${rangeRequests.get()}")
+            assertTrue(out1.readBytes().contentEquals(zipBytes), "Parallel downloaded ZIP must match source byte-for-byte")
+            assertFalse(File(resumeDir, "rec123.zip.state").exists(), "State file must be cleaned up after completion")
+
+            // 2) Cancel mid-download, then resume cleanly from preserved .part + .state
+            slowMode.set(true)
+            val out2 = File(tmpDir, "out2.zip")
+            val client2 = ConnectClient("https://vadavc13.ec.iau.ir:$port", "tok123", http)
+            val halfLatch = CountDownLatch(1)
+            val dlThread = thread {
+                runCatching {
+                    client2.downloadPackage("rec123", out2, connections = 4, resumeDir = resumeDir) { got, _ ->
+                        if (got >= 300_000L) halfLatch.countDown()
+                    }
+                }
+            }
+            assertTrue(halfLatch.await(10, TimeUnit.SECONDS), "Download should reach 300KB before cancel")
+            client2.cancel()
+            dlThread.join(5000)
+            assertFalse(out2.exists(), "Incomplete ZIP must not exist after cancel")
+            assertTrue(File(resumeDir, "rec123.zip.part").exists(), "Partial file must be kept in resumeDir")
+            assertTrue(File(resumeDir, "rec123.zip.state").exists(), "Resume state must be kept in resumeDir")
+
+            // Resume now in fast mode
+            slowMode.set(false)
+            val firstResumeGot = java.util.concurrent.atomic.AtomicLong(-1L)
+            val client3 = ConnectClient("https://vadavc13.ec.iau.ir:$port", "tok123", http)
+            client3.downloadPackage("rec123", out2, connections = 4, resumeDir = resumeDir) { got, _ ->
+                firstResumeGot.compareAndSet(-1L, got)
+            }
+            assertTrue(firstResumeGot.get() > 0L, "Resume should start from saved bytes (>0), got ${firstResumeGot.get()}")
+            assertTrue(out2.readBytes().contentEquals(zipBytes), "Resumed ZIP must match source byte-for-byte")
+            assertFalse(File(resumeDir, "rec123.zip.state").exists(), "State file must be deleted after resumed completion")
+            assertFalse(File(resumeDir, "rec123.zip.part").exists(), "Part file must be moved after resumed completion")
+        } finally {
+            server.stop(0)
+            tmpDir.deleteRecursively()
+        }
+    }
 }
 

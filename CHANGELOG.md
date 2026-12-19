@@ -2,6 +2,14 @@
 
 All notable changes to **Vadana Extractor** are documented in this file.
 
+## [2.0.1] — 2026-12-19
+
+### سرعت دانلود و پایداری شبکه (اندروید و ویندوز)
+- **دانلودر چندکانکشنه (۶ اتصال همزمان):** پشتیبانی خودکار از HTTP Range (`206 Partial Content`) برای افزایش ۳ تا ۵ برابری سرعت دانلود پکیج‌های وادانا (با Fallback امن به حالت تک‌کانکشن در صورت عدم پشتیبانی سرور).
+- **ادامه دانلود خودکار (Resume):** ذخیره وضعیت قطعات دانلود برای هر کلاس (`recId`) در کش موقت و ادامه از همان بایت پس از قطعی اینترنت یا لغو مجدد، با بررسی دقیق `Content-Length` / `ETag` / `Last-Modified`، اعتبارسنجی سلامت ساختار ZIP در پایان و پاک‌سازی خودکار فایل‌های قدیمی‌تر از ۲۴ ساعت.
+- **محاسبه دقیق سرعت پس از Resume:** سرعت دانلود بر اساس بایت‌های دریافتی جدید محاسبه می‌شود و پس از ادامه دانلود دچار پرش عددی کاذب نمی‌شود.
+- **تست واحد کامل:** افزودن تست یکپارچه دانلود موازی و Resume روی سرور محلی به `CoreUnitTests`.
+
 ## [2.0.0] — 2026-12-19
 - **Multi-Select Custom Combinations (Android & Windows):** Users can now either use one-click **Smart Download** or freely toggle any combination of the 4 output modes (`MP4` + `Slides`, `Whiteboard` + `Audio`, etc.) on a single ZIP download.
 - **Saved Course Name Memory Chips with `×` Delete (Android & Windows):** Automatically remembers course names (stripping session suffixes like `جلسه ۳` / `مرور امتحان`) and displays them as one-tap chips with a clear `×` remove button above session tags.

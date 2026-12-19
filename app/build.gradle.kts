@@ -12,8 +12,8 @@ android {
         applicationId = "ir.vadana.extractor"
         minSdk = 24
         targetSdk = 35
-        versionCode = 19
-        versionName = "2.0.0"
+        versionCode = 20
+        versionName = "2.0.1"
     }
 
     splits {
