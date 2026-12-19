@@ -2,6 +2,11 @@
 
 All notable changes to **Vadana Extractor** are documented in this file.
 
+## [2.0.0] — 2026-12-19
+- **Multi-Select Custom Combinations (Android & Windows):** Users can now either use one-click **Smart Download** or freely toggle any combination of the 4 output modes (`MP4` + `Slides`, `Whiteboard` + `Audio`, etc.) on a single ZIP download.
+- **Saved Course Name Memory Chips with `×` Delete (Android & Windows):** Automatically remembers course names (stripping session suffixes like `جلسه ۳` / `مرور امتحان`) and displays them as one-tap chips with a clear `×` remove button above session tags.
+- **Clearer Video Quality Hint:** Added a concise note under Video Quality clarifying that it controls final output sharpness/size while the initial Vadana ZIP package size is fixed.
+
 ## [1.9.2] — 2026-12-19
 - **Instant Video Seeking & Zero Delayed Pen Strokes (Android & Windows):**
   - Added short 3-second H.264 keyframe intervals (`-r 2 -g 6 -keyint_min 2`) so scrubbing/seeking forward or backward in players and Telegram is instant instead of jumping 2–4 minutes.

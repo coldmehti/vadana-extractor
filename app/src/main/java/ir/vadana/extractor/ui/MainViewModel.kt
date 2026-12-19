@@ -32,6 +32,7 @@ data class UiState(
     val customName: String = "",
     val showNameSheet: Boolean = false,
     val mode: OutputMode = OutputMode.SMART_ALL,
+    val selectedModes: Set<OutputMode> = emptySet(),
     val smartIncludeSeparateAudio: Boolean = false,
     val quality: VideoQuality = VideoQuality.HD_720,
     val isRunning: Boolean = false,
@@ -40,12 +41,14 @@ data class UiState(
     val error: String? = null,
     val smartSummary: SmartDownloadSummary? = null,
     val completionReport: ExtractionCompletionReport? = null,
+    val savedCourses: List<String> = emptyList(),
     val logs: List<String> = emptyList(),
     val outputFiles: List<File> = emptyList()
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
-    private val _state = MutableStateFlow(UiState())
+    private val prefs = app.getSharedPreferences("vadana_prefs", android.content.Context.MODE_PRIVATE)
+    private val _state = MutableStateFlow(UiState(savedCourses = loadSavedCourses()))
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     @Volatile
@@ -62,6 +65,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         refreshOutputFiles()
+    }
+
+    private fun loadSavedCourses(): List<String> {
+        val raw = prefs.getString("saved_courses", "").orEmpty()
+        return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(12)
+    }
+
+    private fun persistSavedCourses(list: List<String>) {
+        val cleaned = list.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(12)
+        prefs.edit().putString("saved_courses", cleaned.joinToString("\n")).apply()
+        _state.update { it.copy(savedCourses = cleaned) }
+    }
+
+    fun rememberCourseName(rawName: String) {
+        val prefix = WhiteboardParser.extractCoursePrefix(rawName)
+        if (prefix.isEmpty()) return
+        val next = listOf(prefix) + _state.value.savedCourses.filterNot { it.equals(prefix, ignoreCase = true) }
+        persistSavedCourses(next)
+    }
+
+    fun removeSavedCourse(course: String) {
+        persistSavedCourses(_state.value.savedCourses.filterNot { it == course })
     }
 
     fun log(msg: String) {
@@ -128,7 +153,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onModeChange(mode: OutputMode) {
-        _state.update { it.copy(mode = mode) }
+        if (mode == OutputMode.SMART_ALL) {
+            _state.update { it.copy(mode = OutputMode.SMART_ALL, selectedModes = emptySet()) }
+        } else {
+            _state.update { st ->
+                val base = if (st.mode == OutputMode.SMART_ALL) emptySet() else st.selectedModes
+                val next = if (mode in base) base - mode else base + mode
+                if (next.isEmpty()) {
+                    st.copy(mode = OutputMode.SMART_ALL, selectedModes = emptySet())
+                } else {
+                    st.copy(mode = next.first(), selectedModes = next)
+                }
+            }
+        }
     }
 
     fun onSmartSeparateAudioChange(enabled: Boolean) {
@@ -181,9 +218,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         val ctx = getApplication<Application>()
         val mode = _state.value.mode
+        val selectedModes = _state.value.selectedModes
         val quality = _state.value.quality
         val includeSepAudio = _state.value.smartIncludeSeparateAudio
         val chosenName = customFileName ?: _state.value.customName
+        if (chosenName.isNotBlank()) {
+            rememberCourseName(chosenName)
+        }
 
         cancelRequested.set(false)
         _state.update {
@@ -270,7 +311,121 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     val ftCount = entryNames.count { it.startsWith("ftcontent", true) && it.endsWith(".xml", true) }
                     log("ZIP validated: entries=${entryNames.size}, flv=$flvCount, ftcontent=$ftCount, hasIdx=${"indexstream.xml" in entryNames}")
 
-                    when (mode) {
+                    if (mode != OutputMode.SMART_ALL && selectedModes.size > 1) {
+                        val wantSlides = OutputMode.SLIDES in selectedModes
+                        val wantWb = OutputMode.WHITEBOARD_PDF in selectedModes
+                        val wantVideo = OutputMode.VIDEO in selectedModes
+                        val wantAudio = OutputMode.AUDIO in selectedModes
+
+                        val bgPdfDir = if (wantSlides) sessionOutDir else File(workDir, "bg_slides").apply { mkdirs() }
+                        var rawSlides = emptyList<File>()
+                        if (wantSlides || wantWb || wantVideo) {
+                            checkCancelled()
+                            updateProgress("بررسی و دریافت فایل‌های PDF و اسلایدها...", 24)
+                            rawSlides = runCatching {
+                                SlidesExtractor.downloadSlides(
+                                    client,
+                                    zf,
+                                    bgPdfDir,
+                                    exts = if (wantSlides) setOf(".pdf", ".ppt", ".pptx", ".doc", ".docx") else setOf(".pdf")
+                                ) { d, tot ->
+                                    log("Multi Slide $d/$tot")
+                                    updateProgress("دریافت فایل $d از $tot...", 25 + (5 * d / tot.coerceAtLeast(1)))
+                                }
+                            }.onFailure { log("Multi Slides note: ${it.message}") }.getOrDefault(emptyList())
+                            if (wantSlides) {
+                                rawSlides.forEach { exportToPublicDownloads(it) }
+                            }
+                        }
+                        val pdfPaths = rawSlides.filter { it.extension.equals("pdf", true) }
+
+                        var wbFile: File? = null
+                        if (wantWb) {
+                            checkCancelled()
+                            updateProgress("ساخت PDF دست‌نویس وایت‌بورد...", 32)
+                            val wbOut = FileSafety.uniqueFile(sessionOutDir, "${baseName}_whiteboard.pdf")
+                            inProgressOutputs += wbOut
+                            wbFile = try {
+                                WhiteboardEngine.makePdf(zf, wbOut, pdfPaths = pdfPaths)?.also {
+                                    inProgressOutputs.remove(wbOut)
+                                    exportToPublicDownloads(it)
+                                }
+                            } catch (e: Exception) {
+                                wbOut.delete()
+                                checkCancelled()
+                                log("Multi WB note: ${e.message}")
+                                null
+                            }
+                        }
+
+                        var videoFile: File? = null
+                        if (wantVideo) {
+                            checkCancelled()
+                            updateProgress("ساخت ویدیوی کامل کلاس...", 42)
+                            val mp4Out = FileSafety.uniqueFile(sessionOutDir, "${baseName}_video.mp4")
+                            inProgressOutputs += mp4Out
+                            videoFile = try {
+                                VideoEngine.makeFullVideo(
+                                    zf = zf,
+                                    workDir = File(workDir, "multi_video"),
+                                    outFile = mp4Out,
+                                    pdfPaths = pdfPaths,
+                                    quality = quality
+                                ) { stage, rawPct ->
+                                    val mapped = (42 + ((rawPct - 25).coerceAtLeast(0) * 50 / 75)).coerceIn(42, 92)
+                                    log("[$mapped%] $stage")
+                                    updateProgress(stage, mapped)
+                                }?.also {
+                                    inProgressOutputs.remove(mp4Out)
+                                    exportToPublicDownloads(it)
+                                }
+                            } catch (e: Exception) {
+                                mp4Out.delete()
+                                checkCancelled()
+                                log("Multi Video note: ${e.message}")
+                                null
+                            }
+                        }
+
+                        var audioFile: File? = null
+                        if (wantAudio) {
+                            checkCancelled()
+                            updateProgress("استخراج فایل صوتی مستقل (M4A)...", 94)
+                            val audioOut = FileSafety.uniqueFile(sessionOutDir, "${baseName}_audio.m4a")
+                            inProgressOutputs += audioOut
+                            audioFile = try {
+                                TimelineAndAudio.extractAudio(zf, File(workDir, "multi_audio"), audioOut)?.also {
+                                    inProgressOutputs.remove(audioOut)
+                                    exportToPublicDownloads(it)
+                                }
+                            } catch (e: Exception) {
+                                audioOut.delete()
+                                checkCancelled()
+                                log("Multi Audio note: ${e.message}")
+                                null
+                            }
+                        }
+
+                        val savedList = buildList {
+                            videoFile?.let { add(it) }
+                            wbFile?.let { add(it) }
+                            if (wantSlides) addAll(rawSlides)
+                            audioFile?.let { add(it) }
+                        }
+                        if (savedList.isEmpty()) {
+                            throw RuntimeException("هیچ‌کدام از موارد انتخابی در این کلاس یافت نشد.")
+                        }
+                        val headline = "${savedList.size} فایل انتخابی با موفقیت استخراج شد."
+                        val report = ExtractionCompletionReport(
+                            mode = mode,
+                            headline = headline,
+                            savedFiles = savedList,
+                            saveLocationLabel = "Downloads/VadanaExtractor",
+                            saveLocationSubtext = "فایل‌های انتخابی شما در پوشه Downloads گوشی (بخش VadanaExtractor) ذخیره شدند."
+                        )
+                        _state.update { it.copy(completionReport = report) }
+                        updateProgress(headline, 100)
+                    } else when (mode) {
                         OutputMode.SMART_ALL -> {
                             checkCancelled()
                             updateProgress("دانلود هوشمند (۱/۳): بررسی فایل‌های PDF خام...", 22)

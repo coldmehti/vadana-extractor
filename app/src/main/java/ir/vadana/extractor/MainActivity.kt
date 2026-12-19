@@ -299,9 +299,12 @@ fun VadanaAppScreen(
         FileNameBottomSheet(
             url = state.url,
             mode = state.mode,
+            selectedModes = state.selectedModes,
             quality = state.quality,
             customName = state.customName,
+            savedCourses = state.savedCourses,
             onNameChange = vm::onCustomNameChange,
+            onRemoveSavedCourse = vm::removeSavedCourse,
             onDismiss = vm::dismissNameSheet,
             onConfirm = { name -> vm.startExtraction(name) },
             onUseDefault = { vm.startExtraction("") },
@@ -642,12 +645,33 @@ fun VadanaAppScreen(
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "یا انتخاب دلخواه (ترکیبی)",
+                                    style = ty.labelSmall,
+                                    color = cs.onSurfaceVariant,
+                                    modifier = Modifier.padding(top = 2.dp)
+                                )
+                                if (state.mode != OutputMode.SMART_ALL && state.selectedModes.size > 1) {
+                                    Text(
+                                        text = "${state.selectedModes.size} مورد انتخاب شد",
+                                        style = ty.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = cs.tertiary
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 ModeTonalCard(
                                     mode = OutputMode.VIDEO,
                                     icon = Icons.Rounded.Movie,
-                                    selected = state.mode == OutputMode.VIDEO,
+                                    selected = state.mode != OutputMode.SMART_ALL && OutputMode.VIDEO in state.selectedModes,
                                     enabled = !state.isRunning,
                                     onClick = { vm.onModeChange(OutputMode.VIDEO) },
                                     modifier = Modifier.weight(1f)
@@ -655,7 +679,7 @@ fun VadanaAppScreen(
                                 ModeTonalCard(
                                     mode = OutputMode.WHITEBOARD_PDF,
                                     icon = Icons.Rounded.Draw,
-                                    selected = state.mode == OutputMode.WHITEBOARD_PDF,
+                                    selected = state.mode != OutputMode.SMART_ALL && OutputMode.WHITEBOARD_PDF in state.selectedModes,
                                     enabled = !state.isRunning,
                                     onClick = { vm.onModeChange(OutputMode.WHITEBOARD_PDF) },
                                     modifier = Modifier.weight(1f)
@@ -668,7 +692,7 @@ fun VadanaAppScreen(
                                 ModeTonalCard(
                                     mode = OutputMode.SLIDES,
                                     icon = Icons.Rounded.Slideshow,
-                                    selected = state.mode == OutputMode.SLIDES,
+                                    selected = state.mode != OutputMode.SMART_ALL && OutputMode.SLIDES in state.selectedModes,
                                     enabled = !state.isRunning,
                                     onClick = { vm.onModeChange(OutputMode.SLIDES) },
                                     modifier = Modifier.weight(1f)
@@ -676,7 +700,7 @@ fun VadanaAppScreen(
                                 ModeTonalCard(
                                     mode = OutputMode.AUDIO,
                                     icon = Icons.Rounded.GraphicEq,
-                                    selected = state.mode == OutputMode.AUDIO,
+                                    selected = state.mode != OutputMode.SMART_ALL && OutputMode.AUDIO in state.selectedModes,
                                     enabled = !state.isRunning,
                                     onClick = { vm.onModeChange(OutputMode.AUDIO) },
                                     modifier = Modifier.weight(1f)
@@ -685,16 +709,21 @@ fun VadanaAppScreen(
                         }
 
                         AnimatedVisibility(
-                            visible = state.mode == OutputMode.SMART_ALL || state.mode == OutputMode.VIDEO,
+                            visible = state.mode == OutputMode.SMART_ALL || OutputMode.VIDEO in state.selectedModes,
                             enter = fadeIn() + expandVertically(),
                             exit = fadeOut() + shrinkVertically()
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
                                     text = "کیفیت ویدیو",
                                     style = ty.labelMedium,
                                     color = cs.onSurfaceVariant,
                                     modifier = Modifier.padding(top = 4.dp)
+                                )
+                                Text(
+                                    text = "روی وضوح و حجم فایل نهایی اثر دارد (حجم دانلود اولیه از وادانا ثابت است)",
+                                    style = ty.labelSmall,
+                                    color = cs.onSurfaceVariant.copy(alpha = 0.78f)
                                 )
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
@@ -1073,9 +1102,12 @@ fun VadanaAppScreen(
 private fun FileNameBottomSheet(
     url: String,
     mode: OutputMode,
+    selectedModes: Set<OutputMode>,
     quality: VideoQuality,
     customName: String,
+    savedCourses: List<String>,
     onNameChange: (String) -> Unit,
+    onRemoveSavedCourse: (String) -> Unit,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
     onUseDefault: () -> Unit,
@@ -1087,22 +1119,25 @@ private fun FileNameBottomSheet(
     val parsedId = remember(url) {
         runCatching { RecordingParser.parseRecordingUrl(url).recId }.getOrDefault("vadana")
     }
-    val ext = when (mode) {
-        OutputMode.SMART_ALL -> " (پکیج هوشمند)"
-        OutputMode.VIDEO -> ".mp4"
-        OutputMode.WHITEBOARD_PDF -> ".pdf"
-        OutputMode.AUDIO -> ".m4a"
-        OutputMode.SLIDES -> " (پوشه)"
+    val isMulti = mode != OutputMode.SMART_ALL && selectedModes.size > 1
+    val ext = when {
+        isMulti -> " (${selectedModes.size} خروجی انتخابی)"
+        mode == OutputMode.SMART_ALL -> " (پکیج هوشمند)"
+        mode == OutputMode.VIDEO -> ".mp4"
+        mode == OutputMode.WHITEBOARD_PDF -> ".pdf"
+        mode == OutputMode.AUDIO -> ".m4a"
+        else -> " (پوشه)"
     }
     val previewFileName = if (customName.isNotBlank()) {
         "${sanitize(customName, parsedId)}$ext"
     } else {
-        when (mode) {
-            OutputMode.SMART_ALL -> "$parsedId (فیلم + PDF + صوت)"
-            OutputMode.VIDEO -> "${parsedId}_${quality.name.lowercase()}.mp4"
-            OutputMode.WHITEBOARD_PDF -> "${parsedId}_whiteboard.pdf"
-            OutputMode.AUDIO -> "${parsedId}_audio.m4a"
-            OutputMode.SLIDES -> "$parsedId (پوشه)"
+        when {
+            isMulti -> "$parsedId (${selectedModes.size} خروجی انتخابی)"
+            mode == OutputMode.SMART_ALL -> "$parsedId (فیلم + PDF + صوت)"
+            mode == OutputMode.VIDEO -> "${parsedId}_${quality.name.lowercase()}.mp4"
+            mode == OutputMode.WHITEBOARD_PDF -> "${parsedId}_whiteboard.pdf"
+            mode == OutputMode.AUDIO -> "${parsedId}_audio.m4a"
+            else -> "$parsedId (پوشه)"
         }
     }
 
@@ -1120,7 +1155,7 @@ private fun FileNameBottomSheet(
                     .imePadding()
                     .padding(horizontal = 24.dp)
                     .padding(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1147,7 +1182,7 @@ private fun FileNameBottomSheet(
                             color = cs.onSurface
                         )
                         Text(
-                            text = "اسم درس و جلسه را بنویسید تا مرتب ذخیره شود",
+                            text = "اسم درس خودکار ذخیره می‌شود تا دفعه بعد با یک لمس انتخاب کنید",
                             style = ty.bodySmall,
                             color = cs.onSurfaceVariant
                         )
@@ -1159,7 +1194,7 @@ private fun FileNameBottomSheet(
                     onValueChange = onNameChange,
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text("نام ویدیو / فایل") },
-                    placeholder = { Text("مثلاً: نظریه زبان‌ها - جلسه ۴") },
+                    placeholder = { Text("مثلاً: هوش مصنوعی - جلسه ۴") },
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -1176,6 +1211,60 @@ private fun FileNameBottomSheet(
                         }
                     }
                 )
+
+                if (savedCourses.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "درس‌های ذخیره‌شده شما:",
+                            style = ty.labelSmall,
+                            color = cs.primary
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            savedCourses.forEach { course ->
+                                Surface(
+                                    shape = CircleShape,
+                                    color = cs.primaryContainer.copy(alpha = 0.7f),
+                                    border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.45f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .clickable { onNameChange(course) }
+                                            .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = course,
+                                            style = ty.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = cs.onPrimaryContainer
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .clip(CircleShape)
+                                                .background(cs.surface.copy(alpha = 0.35f))
+                                                .clickable { onRemoveSavedCourse(course) },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "حذف درس $course",
+                                                tint = cs.onPrimaryContainer,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 val suggestions = listOf("جلسه ۱", "جلسه ۲", "جلسه ۳", "مرور امتحان", "حل تمرین")
                 Row(

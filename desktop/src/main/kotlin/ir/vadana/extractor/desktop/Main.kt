@@ -470,7 +470,7 @@ private fun VadanaDesktopShell(
                                 color = t.foreground
                             )
                             Text(
-                                text = "نسخه ۱.۹.۲ • دسکتاپ",
+                                text = "نسخه ۲.۰.۰ • دسکتاپ",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = t.tertiaryForeground
                             )
@@ -939,6 +939,61 @@ private fun ExtractorWorkspace(
                         modifier = Modifier.fillMaxWidth()
                     )
 
+                    if (state.savedCourses.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text(
+                                text = "درس‌های ذخیره‌شده شما:",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = t.primary
+                            )
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                state.savedCourses.forEach { course ->
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(t.primaryTint)
+                                            .border(1.dp, t.primary.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                                            .pointerHoverIcon(if (!state.isRunning) PointerIcon.Hand else PointerIcon.Default)
+                                            .clickable(enabled = !state.isRunning) {
+                                                controller.onCustomNameChange(course)
+                                            }
+                                            .padding(start = 10.dp, end = 5.dp, top = 4.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = course,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = t.foreground
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .size(18.dp)
+                                                .clip(CircleShape)
+                                                .background(t.cardFill.copy(alpha = 0.55f))
+                                                .pointerHoverIcon(if (!state.isRunning) PointerIcon.Hand else PointerIcon.Default)
+                                                .clickable(enabled = !state.isRunning) {
+                                                    controller.removeSavedCourse(course)
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "حذف درس $course",
+                                                tint = t.mutedForeground,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1138,55 +1193,82 @@ private fun ExtractorWorkspace(
                         }
                     }
 
-                    // 4 Single-Mode Flat Tiles
+                    // 4 Multi-Select Mode Flat Tiles
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "یا انتخاب دلخواه (ترکیبی — می‌توانید چند مورد را همزمان انتخاب کنید):",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = t.mutedForeground
+                        )
+                        if (state.mode != OutputMode.SMART_ALL && state.selectedModes.size > 1) {
+                            Text(
+                                text = "${state.selectedModes.size} مورد انتخاب شد",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = t.cta
+                            )
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        ModeFlatTile(OutputMode.VIDEO, Icons.Rounded.Movie, state.mode == OutputMode.VIDEO, !state.isRunning, t, { controller.onModeChange(OutputMode.VIDEO) }, Modifier.weight(1f))
-                        ModeFlatTile(OutputMode.WHITEBOARD_PDF, Icons.Rounded.Draw, state.mode == OutputMode.WHITEBOARD_PDF, !state.isRunning, t, { controller.onModeChange(OutputMode.WHITEBOARD_PDF) }, Modifier.weight(1f))
-                        ModeFlatTile(OutputMode.SLIDES, Icons.Rounded.Slideshow, state.mode == OutputMode.SLIDES, !state.isRunning, t, { controller.onModeChange(OutputMode.SLIDES) }, Modifier.weight(1f))
-                        ModeFlatTile(OutputMode.AUDIO, Icons.Rounded.GraphicEq, state.mode == OutputMode.AUDIO, !state.isRunning, t, { controller.onModeChange(OutputMode.AUDIO) }, Modifier.weight(1f))
+                        ModeFlatTile(OutputMode.VIDEO, Icons.Rounded.Movie, state.mode != OutputMode.SMART_ALL && OutputMode.VIDEO in state.selectedModes, !state.isRunning, t, { controller.onModeChange(OutputMode.VIDEO) }, Modifier.weight(1f))
+                        ModeFlatTile(OutputMode.WHITEBOARD_PDF, Icons.Rounded.Draw, state.mode != OutputMode.SMART_ALL && OutputMode.WHITEBOARD_PDF in state.selectedModes, !state.isRunning, t, { controller.onModeChange(OutputMode.WHITEBOARD_PDF) }, Modifier.weight(1f))
+                        ModeFlatTile(OutputMode.SLIDES, Icons.Rounded.Slideshow, state.mode != OutputMode.SMART_ALL && OutputMode.SLIDES in state.selectedModes, !state.isRunning, t, { controller.onModeChange(OutputMode.SLIDES) }, Modifier.weight(1f))
+                        ModeFlatTile(OutputMode.AUDIO, Icons.Rounded.GraphicEq, state.mode != OutputMode.SMART_ALL && OutputMode.AUDIO in state.selectedModes, !state.isRunning, t, { controller.onModeChange(OutputMode.AUDIO) }, Modifier.weight(1f))
                     }
 
                     // Video Quality Segmented Selector
-                    AnimatedVisibility(visible = state.mode == OutputMode.SMART_ALL || state.mode == OutputMode.VIDEO) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text("کیفیت ویدیو:", style = MaterialTheme.typography.labelMedium, color = t.mutedForeground)
+                    AnimatedVisibility(visible = state.mode == OutputMode.SMART_ALL || OutputMode.VIDEO in state.selectedModes) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(t.cardMuted)
-                                    .border(1.dp, t.border, RoundedCornerShape(8.dp))
-                                    .padding(3.dp),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                VideoQuality.entries.forEach { q ->
-                                    val sel = state.quality == q
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (sel) t.cta else Color.Transparent)
-                                            .pointerHoverIcon(if (!state.isRunning) PointerIcon.Hand else PointerIcon.Default)
-                                            .clickable(enabled = !state.isRunning) { controller.onQualityChange(q) }
-                                            .padding(vertical = 8.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = q.label,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                                            color = if (sel) t.onCta else t.mutedForeground
-                                        )
+                                Text("کیفیت ویدیو:", style = MaterialTheme.typography.labelMedium, color = t.mutedForeground)
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(t.cardMuted)
+                                        .border(1.dp, t.border, RoundedCornerShape(8.dp))
+                                        .padding(3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    VideoQuality.entries.forEach { q ->
+                                        val sel = state.quality == q
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (sel) t.cta else Color.Transparent)
+                                                .pointerHoverIcon(if (!state.isRunning) PointerIcon.Hand else PointerIcon.Default)
+                                                .clickable(enabled = !state.isRunning) { controller.onQualityChange(q) }
+                                                .padding(vertical = 8.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = q.label,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (sel) t.onCta else t.mutedForeground
+                                            )
+                                        }
                                     }
                                 }
                             }
+                            Text(
+                                text = "تأثیر روی وضوح و حجم فایل نهایی ویدیو (حجم دانلود اولیه پکیج از وادانا ثابت است)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = t.tertiaryForeground
+                            )
                         }
                     }
                 }

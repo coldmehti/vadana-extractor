@@ -274,6 +274,21 @@ object WhiteboardParser {
         return cleaned.ifEmpty { fallback }
     }
 
+    /**
+     * Extracts a reusable course name from a user-entered file/folder name by stripping
+     * trailing session suffixes like " - جلسه ۳", " - فصل ۱", " - حل تمرین", " - مرور امتحان".
+     * Returns empty string if the input is just a generic session tag or blank.
+     */
+    fun extractCoursePrefix(raw: String): String {
+        var s = raw.trim().replace(Regex("""\s+"""), " ")
+        if (s.isEmpty()) return ""
+        val suffixRe = Regex("""\s*[-–—_]\s*(جلسه|فصل|بخش|هفته|مرور امتحان|حل تمرین|تمرین|کلاس).*$""")
+        s = suffixRe.replace(s, "").trim()
+        val genericOnlyRe = Regex("""^(جلسه|فصل|بخش|هفته|مرور امتحان|حل تمرین|تمرین|کلاس)(\s+[\d۰-۹]+)?$""")
+        if (s.length < 2 || genericOnlyRe.matches(s)) return ""
+        return s.take(40)
+    }
+
     private fun unescapeHtml(input: String): String {
         var s = input
             .replace("&nbsp;", " ")

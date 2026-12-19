@@ -36,6 +36,7 @@ data class DesktopUiState(
     val localZipPath: String? = null,
     val customName: String = "",
     val mode: OutputMode = OutputMode.SMART_ALL,
+    val selectedModes: Set<OutputMode> = emptySet(),
     val smartIncludeSeparateAudio: Boolean = false,
     val quality: VideoQuality = VideoQuality.FHD_1080,
     val outputDir: File = defaultOutputDir(),
@@ -45,6 +46,7 @@ data class DesktopUiState(
     val error: String? = null,
     val smartSummary: SmartDownloadSummary? = null,
     val completionReport: ExtractionCompletionReport? = null,
+    val savedCourses: List<String> = emptyList(),
     val lastSessionDir: File? = null,
     val logs: List<String> = emptyList(),
     val outputFiles: List<File> = emptyList(),
@@ -63,7 +65,8 @@ data class DesktopUiState(
 
 class DesktopController {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val _state = MutableStateFlow(DesktopUiState())
+    private val coursesFile = File(File(System.getProperty("user.home").orEmpty(), ".vadana-extractor"), "saved_courses.txt")
+    private val _state = MutableStateFlow(DesktopUiState(savedCourses = loadSavedCourses()))
     val state: StateFlow<DesktopUiState> = _state.asStateFlow()
 
     private var currentJob: Job? = null
@@ -85,6 +88,35 @@ class DesktopController {
         }
     }
 
+    private fun loadSavedCourses(): List<String> = runCatching {
+        if (!coursesFile.isFile) return emptyList()
+        coursesFile.readLines(Charsets.UTF_8)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(12)
+    }.getOrDefault(emptyList())
+
+    private fun persistSavedCourses(list: List<String>) {
+        val cleaned = list.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(12)
+        runCatching {
+            coursesFile.parentFile?.mkdirs()
+            coursesFile.writeText(cleaned.joinToString("\n"), Charsets.UTF_8)
+        }
+        _state.update { it.copy(savedCourses = cleaned) }
+    }
+
+    fun rememberCourseName(rawName: String) {
+        val prefix = WhiteboardParser.extractCoursePrefix(rawName)
+        if (prefix.isEmpty()) return
+        val next = listOf(prefix) + _state.value.savedCourses.filterNot { it.equals(prefix, ignoreCase = true) }
+        persistSavedCourses(next)
+    }
+
+    fun removeSavedCourse(course: String) {
+        persistSavedCourses(_state.value.savedCourses.filterNot { it == course })
+    }
+
     fun log(msg: String) {
         val ts = timeFmt.format(Date())
         val line = "[$ts] $msg"
@@ -96,7 +128,21 @@ class DesktopController {
     fun toggleTheme() = _state.update { it.copy(darkTheme = !it.darkTheme) }
     fun onUrlChange(url: String) = _state.update { it.copy(url = url, localZipPath = null, error = null) }
     fun onCustomNameChange(name: String) = _state.update { it.copy(customName = name) }
-    fun onModeChange(mode: OutputMode) = _state.update { it.copy(mode = mode) }
+    fun onModeChange(mode: OutputMode) {
+        if (mode == OutputMode.SMART_ALL) {
+            _state.update { it.copy(mode = OutputMode.SMART_ALL, selectedModes = emptySet()) }
+        } else {
+            _state.update { st ->
+                val base = if (st.mode == OutputMode.SMART_ALL) emptySet() else st.selectedModes
+                val next = if (mode in base) base - mode else base + mode
+                if (next.isEmpty()) {
+                    st.copy(mode = OutputMode.SMART_ALL, selectedModes = emptySet())
+                } else {
+                    st.copy(mode = next.first(), selectedModes = next)
+                }
+            }
+        }
+    }
     fun onSmartSeparateAudioChange(enabled: Boolean) = _state.update { it.copy(smartIncludeSeparateAudio = enabled) }
     fun onQualityChange(quality: VideoQuality) = _state.update { it.copy(quality = quality) }
 
@@ -182,7 +228,14 @@ class DesktopController {
             rec
         } else null
 
-        if ((st.mode == OutputMode.SMART_ALL || st.mode == OutputMode.VIDEO || st.mode == OutputMode.AUDIO) && !DesktopFfmpegRunner.isAvailable()) {
+        val mode = st.mode
+        val selectedModes = st.selectedModes
+        val needsFfmpeg = mode == OutputMode.SMART_ALL ||
+            mode == OutputMode.VIDEO ||
+            mode == OutputMode.AUDIO ||
+            OutputMode.VIDEO in selectedModes ||
+            OutputMode.AUDIO in selectedModes
+        if (needsFfmpeg && !DesktopFfmpegRunner.isAvailable()) {
             _state.update {
                 it.copy(
                     ffmpegAvailable = false,
@@ -192,9 +245,11 @@ class DesktopController {
             return
         }
 
-        val mode = st.mode
         val quality = st.quality
         val chosenName = st.customName
+        if (chosenName.isNotBlank()) {
+            rememberCourseName(chosenName)
+        }
         val includeSepAudio = st.smartIncludeSeparateAudio
         val outputRoot = st.outputDir.apply { mkdirs() }
 
@@ -288,7 +343,121 @@ class DesktopController {
                     val ftCount = entryNames.count { it.startsWith("ftcontent", true) && it.endsWith(".xml", true) }
                     log("ZIP validated: entries=${entryNames.size}, flv=$flvCount, ftcontent=$ftCount, hasIdx=${"indexstream.xml" in entryNames}")
 
-                    when (mode) {
+                    if (mode != OutputMode.SMART_ALL && selectedModes.size > 1) {
+                        val wantSlides = OutputMode.SLIDES in selectedModes
+                        val wantWb = OutputMode.WHITEBOARD_PDF in selectedModes
+                        val wantVideo = OutputMode.VIDEO in selectedModes
+                        val wantAudio = OutputMode.AUDIO in selectedModes
+
+                        val bgPdfDir = if (wantSlides) sessionOutDir else File(workDir, "bg_slides").apply { mkdirs() }
+                        var rawSlides = emptyList<File>()
+                        if (client != null && (wantSlides || wantWb || wantVideo)) {
+                            checkCancelled()
+                            updateProgress("بررسی و دریافت فایل‌های PDF و اسلایدها...", 24)
+                            rawSlides = runCatching {
+                                SlidesExtractor.downloadSlides(
+                                    client,
+                                    zf,
+                                    bgPdfDir,
+                                    exts = if (wantSlides) setOf(".pdf", ".ppt", ".pptx", ".doc", ".docx") else setOf(".pdf")
+                                ) { d, tot ->
+                                    log("Multi Slide $d/$tot")
+                                    updateProgress("دریافت فایل $d از $tot...", 25 + (5 * d / tot.coerceAtLeast(1)))
+                                }
+                            }.onFailure { log("Multi Slides note: ${it.message}") }.getOrDefault(emptyList())
+                        }
+                        val pdfPaths = rawSlides.filter { it.extension.equals("pdf", true) }
+
+                        var wbFile: File? = null
+                        if (wantWb) {
+                            checkCancelled()
+                            updateProgress("ساخت PDF دست‌نویس وایت‌بورد...", 32)
+                            val wbTarget = FileSafety.uniqueFile(sessionOutDir, "${baseName}_whiteboard.pdf")
+                            inProgressOutputs += wbTarget
+                            wbFile = try {
+                                DesktopWhiteboardEngine.makePdf(zf = zf, outPdf = wbTarget, pdfPaths = pdfPaths)?.also {
+                                    inProgressOutputs.remove(wbTarget)
+                                }
+                            } catch (e: Exception) {
+                                wbTarget.delete()
+                                checkCancelled()
+                                log("Multi WB note: ${e.message}")
+                                null
+                            }
+                        }
+
+                        var videoFile: File? = null
+                        if (wantVideo) {
+                            checkCancelled()
+                            updateProgress("ساخت ویدیوی کامل کلاس...", 42)
+                            var lastLoggedPct = -1
+                            val mp4Target = FileSafety.uniqueFile(sessionOutDir, "${baseName}_video.mp4")
+                            inProgressOutputs += mp4Target
+                            videoFile = try {
+                                DesktopVideoEngine.makeFullVideo(
+                                    zf = zf,
+                                    workDir = File(workDir, "multi_video"),
+                                    outFile = mp4Target,
+                                    pdfPaths = pdfPaths,
+                                    quality = quality,
+                                    maxFps = 2f
+                                ) { msg, rawPct ->
+                                    val mapped = (42 + ((rawPct - 25).coerceAtLeast(0) * 50 / 75)).coerceIn(42, 92)
+                                    if (mapped != lastLoggedPct) {
+                                        lastLoggedPct = mapped
+                                        log("[$mapped%] $msg")
+                                    }
+                                    updateProgress(msg, mapped)
+                                }?.also { inProgressOutputs.remove(mp4Target) }
+                            } catch (e: Exception) {
+                                mp4Target.delete()
+                                checkCancelled()
+                                log("Multi Video note: ${e.message}")
+                                null
+                            }
+                        }
+
+                        var audioFile: File? = null
+                        if (wantAudio) {
+                            checkCancelled()
+                            updateProgress("استخراج فایل صوتی مستقل (M4A)...", 94)
+                            val audioTarget = FileSafety.uniqueFile(sessionOutDir, "${baseName}_audio.m4a")
+                            inProgressOutputs += audioTarget
+                            audioFile = try {
+                                TimelineCore.extractAudio(
+                                    DesktopFfmpegRunner,
+                                    zf,
+                                    File(workDir, "multi_audio"),
+                                    audioTarget
+                                )?.also { inProgressOutputs.remove(audioTarget) }
+                            } catch (e: Exception) {
+                                audioTarget.delete()
+                                checkCancelled()
+                                log("Multi Audio note: ${e.message}")
+                                null
+                            }
+                        }
+
+                        val savedList = buildList {
+                            videoFile?.let { add(it) }
+                            wbFile?.let { add(it) }
+                            if (wantSlides) addAll(rawSlides)
+                            audioFile?.let { add(it) }
+                        }
+                        if (savedList.isEmpty()) {
+                            throw RuntimeException("هیچ‌کدام از موارد انتخابی در این کلاس یافت نشد.")
+                        }
+                        val headline = "${savedList.size} فایل انتخابی با موفقیت استخراج شد."
+                        val report = ExtractionCompletionReport(
+                            mode = mode,
+                            headline = headline,
+                            savedFiles = savedList,
+                            saveLocationLabel = sessionOutDir.absolutePath,
+                            saveLocationSubtext = "فایل‌های انتخابی شما در پوشه کلاس ذخیره شدند."
+                        )
+                        _state.update { it.copy(completionReport = report, lastSessionDir = sessionOutDir) }
+                        updateProgress(headline, 100)
+                    } else when (mode) {
                         OutputMode.SMART_ALL -> {
                             var rawSlides = emptyList<File>()
                             val slidesSkippedOffline = client == null

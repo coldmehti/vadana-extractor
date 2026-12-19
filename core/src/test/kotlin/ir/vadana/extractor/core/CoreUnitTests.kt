@@ -453,4 +453,17 @@ class CoreUnitTests {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun coursePrefixExtractionStripsSessionSuffixes() {
+        assertEquals("هوش مصنوعی", WhiteboardParser.extractCoursePrefix("هوش مصنوعی - جلسه ۳"))
+        assertEquals("هوش مصنوعی", WhiteboardParser.extractCoursePrefix("هوش مصنوعی - فصل ۲"))
+        assertEquals("نظریه زبان‌ها", WhiteboardParser.extractCoursePrefix("نظریه زبان‌ها - مرور امتحان"))
+        assertEquals("نظریه زبان‌ها", WhiteboardParser.extractCoursePrefix("نظریه زبان‌ها - حل تمرین"))
+        assertEquals("ساختمان داده", WhiteboardParser.extractCoursePrefix("ساختمان داده"))
+        assertEquals("", WhiteboardParser.extractCoursePrefix("جلسه ۱"))
+        assertEquals("", WhiteboardParser.extractCoursePrefix("فصل ۲"))
+        assertEquals("", WhiteboardParser.extractCoursePrefix("   "))
+    }
 }
+
